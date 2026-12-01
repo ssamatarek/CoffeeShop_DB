@@ -1,16 +1,16 @@
 
+import os
+from contextlib import closing
+
 import tkinter as tk
 from tkinter import ttk, messagebox
 from decimal import Decimal, InvalidOperation
 import pyodbc
 
 # ---------------------------------------------------------------- settings
-CONN_STR = (
-    "DRIVER={ODBC Driver 17 for SQL Server};"
-    "SERVER=localhost;"          # e.g. localhost\\SQLEXPRESS
-    "DATABASE=DB1;"
-    "Trusted_Connection=yes;"    # Windows auth. For SQL auth use UID=...;PWD=...;
-    "TrustServerCertificate=yes;"
+CONN_STR = os.getenv("COFFEE_DB_CONNECTION") or (
+    "DRIVER={ODBC Driver 17 for SQL Server};SERVER=localhost;"
+    "DATABASE=DB1;Trusted_Connection=yes;TrustServerCertificate=yes;"
 )
 ORDER_STATUSES = ["Pending", "Preparing", "Completed", "Cancelled"]
 
@@ -37,6 +37,61 @@ def execute(sql, params=()):
         conn.commit()
     finally:
         conn.close()
+
+
+def save_cart(customer_id, cart):
+    if not cart:
+        raise ValueError("The cart is empty")
+    with closing(get_conn()) as conn, conn:
+        cur = conn.cursor()
+        cur.execute("INSERT INTO dbo.OrderTable (customer_id) OUTPUT INSERTED.order_id VALUES (?)",
+                    customer_id)
+        order_id = cur.fetchone()[0]
+        for pid in sorted(cart):
+            name, quoted_price, quantity = cart[pid]
+            if quantity <= 0:
+                raise ValueError("Quantity must be positive")
+            cur.execute("""UPDATE dbo.Product SET stock = stock - ?
+                           OUTPUT inserted.price
+                           WHERE product_id = ? AND stock >= ?""", quantity, pid, quantity)
+            row = cur.fetchone()
+            if row is None:
+                raise ValueError(f"Not enough stock for '{name}'")
+            if row[0] != quoted_price:
+                raise ValueError(f"Price changed for '{name}'. Refresh and add the product again.")
+            cur.execute("""INSERT INTO dbo.OrderItem (order_id, product_id, quantity, unit_price)
+                           VALUES (?, ?, ?, ?)""", order_id, pid, quantity, row[0])
+        return order_id
+
+
+def change_order(order_id, new_status=None):
+    """A missing target status requests deletion. Serialize edits to the same order."""
+    with closing(get_conn()) as conn, conn:
+        cur = conn.cursor()
+        cur.execute("SELECT status FROM dbo.OrderTable WITH (UPDLOCK, HOLDLOCK) WHERE order_id = ?",
+                    order_id)
+        row = cur.fetchone()
+        if row is None:
+            raise ValueError("This order no longer exists.")
+        old_status = row[0]
+        if old_status == new_status:
+            return
+        if old_status == "Completed":
+            raise ValueError("Completed sales are final.")
+        if new_status is not None:
+            allowed = {"Pending": ("Preparing", "Completed", "Cancelled"),
+                       "Preparing": ("Completed", "Cancelled"), "Cancelled": ()}
+            if new_status not in allowed[old_status]:
+                raise ValueError(f"Cannot change {old_status} to {new_status}.")
+        if old_status != "Cancelled" and new_status in (None, "Cancelled"):
+            cur.execute("""UPDATE p SET stock = p.stock + i.quantity
+                           FROM dbo.Product p JOIN dbo.OrderItem i ON i.product_id = p.product_id
+                           WHERE i.order_id = ?""", order_id)
+        if new_status is None:
+            cur.execute("DELETE FROM dbo.OrderItem WHERE order_id = ?", order_id)
+            cur.execute("DELETE FROM dbo.OrderTable WHERE order_id = ?", order_id)
+        else:
+            cur.execute("UPDATE dbo.OrderTable SET status = ? WHERE order_id = ?", new_status, order_id)
 
 
 def show_error(e):
@@ -115,6 +170,11 @@ class CrudTab(ttk.Frame):
                     vals.append(raw)
             except (ValueError, InvalidOperation):
                 raise ValueError(f"'{label}' has an invalid value")
+        for (col, label, _, _), value in zip(self.fields, vals):
+            if col == "price" and not value.is_finite():
+                raise ValueError("Price must be finite")
+            if col in ("stock", "price") and value < 0:
+                raise ValueError(f"{label} must be zero or greater")
         return vals
 
     # -- actions
@@ -253,6 +313,12 @@ class OrdersTab(ttk.Frame):
                 self.products[f"{pid} - {name} ({price} EGP, stock {stock})"] = (pid, name, price, stock)
             self.cb_product["values"] = list(self.products)
 
+            if self.cb_product.get() not in self.products:
+                self.cb_product.set("")
+            if self.cb_customer.get() not in self.customers:
+                self.cb_customer.set("")
+            self.items_tree.delete(*self.items_tree.get_children())
+            self.cb_status.set("")
             self.orders_tree.delete(*self.orders_tree.get_children())
             rows = query("""SELECT T.order_id, C.full_name, T.order_date, T.status, T.total
                             FROM order_totals T JOIN Customer C ON C.customer_id = T.customer_id
@@ -303,29 +369,15 @@ class OrdersTab(ttk.Frame):
             return messagebox.showwarning("Warning", "Choose a customer")
         if not self.cart:
             return messagebox.showwarning("Warning", "The cart is empty")
-        conn = get_conn()
         try:
-            cur = conn.cursor()
-            cur.execute("INSERT INTO OrderTable (customer_id) OUTPUT INSERTED.order_id VALUES (?)",
-                        self.customers[cust])
-            order_id = cur.fetchone()[0]
-            for pid, (name, _, q) in self.cart.items():
-                cur.execute("UPDATE Product SET stock = stock - ? WHERE product_id = ? AND stock >= ?",
-                            q, pid, q)
-                if cur.rowcount == 0:
-                    raise ValueError(f"Not enough stock for '{name}'")
-                cur.execute("INSERT INTO OrderItem (order_id, product_id, quantity) VALUES (?, ?, ?)",
-                            order_id, pid, q)
-            conn.commit()
-            self.cart.clear()
-            self.draw_cart()
-            self.refresh()
-            messagebox.showinfo("Done", f"Order #{order_id} saved")
+            order_id = save_cart(self.customers[cust], self.cart)
         except Exception as e:
-            conn.rollback()
-            show_error(e)
-        finally:
-            conn.close()
+            self.refresh()
+            return show_error(e)
+        self.cart.clear()
+        self.draw_cart()
+        self.refresh()
+        messagebox.showinfo("Done", f"Order #{order_id} saved")
 
     def selected_order(self):
         sel = self.orders_tree.selection()
@@ -342,7 +394,7 @@ class OrdersTab(ttk.Frame):
         self.cb_status.set(self.orders_tree.item(sel[0], "values")[3])
         self.items_tree.delete(*self.items_tree.get_children())
         try:
-            for r in query("""SELECT P.product_name, OI.quantity, P.price
+            for r in query("""SELECT P.product_name, OI.quantity, OI.unit_price
                               FROM OrderItem OI JOIN Product P ON P.product_id = OI.product_id
                               WHERE OI.order_id = ?""", [oid]):
                 self.items_tree.insert("", "end", values=r)
@@ -354,31 +406,20 @@ class OrdersTab(ttk.Frame):
         if oid is None or not self.cb_status.get():
             return
         try:
-            execute("UPDATE OrderTable SET status = ? WHERE order_id = ?", [self.cb_status.get(), oid])
+            change_order(oid, self.cb_status.get())
             self.refresh()
         except Exception as e:
             show_error(e)
 
     def delete_order(self):
         oid = self.selected_order()
-        if oid is None or not messagebox.askyesno("Confirm", f"Delete order #{oid} and restore stock?"):
+        if oid is None or not messagebox.askyesno("Confirm", f"Delete order #{oid} (any reserved stock will be released)?"):
             return
-        conn = get_conn()
         try:
-            cur = conn.cursor()
-            cur.execute("""UPDATE P SET P.stock = P.stock + OI.quantity
-                           FROM Product P JOIN OrderItem OI ON OI.product_id = P.product_id
-                           WHERE OI.order_id = ?""", oid)
-            cur.execute("DELETE FROM OrderItem WHERE order_id = ?", oid)
-            cur.execute("DELETE FROM OrderTable WHERE order_id = ?", oid)
-            conn.commit()
-            self.items_tree.delete(*self.items_tree.get_children())
+            change_order(oid)
             self.refresh()
         except Exception as e:
-            conn.rollback()
             show_error(e)
-        finally:
-            conn.close()
 
 
 # ---------------------------------------------------------------- main window
